@@ -1,4 +1,7 @@
-import sqlite3
+import os
+from dotenv import load_dotenv
+import psycopg
+from psycopg.rows import dict_row
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
@@ -8,26 +11,28 @@ app = FastAPI()
 # Database Initialization
 # ==========================
 
-connection = sqlite3.connect("tasks.db", check_same_thread=False)
+load_dotenv()
+DATABASE_URL = os.getenv("DATABASE_URL", "postgres://postgres:dev@localhost:5432/tasks")
+# Connect to Postgres using dict_row so rows behave like native Python dictionaries
+connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
 cursor = connection.cursor()
 
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS tasks (
-    id INTEGER PRIMARY KEY,
+    id SERIAL PRIMARY KEY,
     title TEXT NOT NULL,
-    done BOOLEAN NOT NULL
+    done BOOLEAN NOT NULL DEFAULT FALSE
 )
 """)
-
 connection.commit()
 
 # Insert sample tasks only on the first run
 cursor.execute("SELECT COUNT(*) FROM tasks")
-count = cursor.fetchone()[0]
+count = cursor.fetchone()["count"]
 
 if count == 0:
     cursor.executemany(
-        "INSERT INTO tasks (title, done) VALUES (?, ?)",
+        "INSERT INTO tasks (title, done) VALUES (%s, %s)",
         [
             ("Setup server", True),
             ("Build root endpoint", True),
@@ -68,41 +73,25 @@ def check_health():
 @app.get("/tasks")
 def get_all_tasks():
     cursor.execute("SELECT id, title, done FROM tasks")
-    rows = cursor.fetchall()
-
-    tasks = []
-
-    for row in rows:
-        task = {
-            "id": row[0],
-            "title": row[1],
-            "done": bool(row[2])
-        }
-        tasks.append(task)
-
-    return tasks
+    # Returns a list of dictionaries directly—no loops needed!
+    return cursor.fetchall()
 
 
 @app.get("/tasks/{task_id}")
 def get_single_task(task_id: int):
     cursor.execute(
-        "SELECT id, title, done FROM tasks WHERE id = ?",
+        "SELECT id, title, done FROM tasks WHERE id = %s",
         (task_id,)
     )
+    task = cursor.fetchone()
 
-    row = cursor.fetchone()
-
-    if row is None:
+    if task is None:
         raise HTTPException(
             status_code=404,
             detail=f"Task {task_id} not found"
         )
 
-    return {
-        "id": row[0],
-        "title": row[1],
-        "done": bool(row[2])
-    }
+    return task
 
 
 @app.post("/tasks", status_code=201)
@@ -113,15 +102,16 @@ def create_task(task: TaskCreate):
             detail="Title cannot be empty or contain only whitespace."
         )
 
+    # Postgres uses RETURNING id to get the new task's ID
     cursor.execute(
-        "INSERT INTO tasks (title, done) VALUES (?, ?)",
+        "INSERT INTO tasks (title, done) VALUES (%s, %s) RETURNING id",
         (task.title, False)
     )
-
+    new_id = cursor.fetchone()["id"]
     connection.commit()
 
     return {
-        "id": cursor.lastrowid,
+        "id": new_id,
         "title": task.title,
         "done": False
     }
@@ -136,10 +126,9 @@ def update_task(task_id: int, task: TaskUpdate):
         )
 
     cursor.execute(
-        "UPDATE tasks SET title = ?, done = ? WHERE id = ?",
+        "UPDATE tasks SET title = %s, done = %s WHERE id = %s",
         (task.title, task.done, task_id)
     )
-
     connection.commit()
 
     if cursor.rowcount == 0:
@@ -158,10 +147,9 @@ def update_task(task_id: int, task: TaskUpdate):
 @app.delete("/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int):
     cursor.execute(
-        "DELETE FROM tasks WHERE id = ?",
+        "DELETE FROM tasks WHERE id = %s",
         (task_id,)
     )
-
     connection.commit()
 
     if cursor.rowcount == 0:
